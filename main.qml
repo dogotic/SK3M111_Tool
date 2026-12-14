@@ -16,6 +16,19 @@ ApplicationWindow {
     readonly property var holdDefaults: [4602, 4301, 2602, 2477, 2477, 2301, 2301, 2176,
                                          2176, 2000, 2000, 2000, 2000, 2000, 2000, 2000]
 
+    Connections {
+        target: serialHandler
+        function onThresholdsRead(trigs, holds) {
+            for (var i = 0; i < 16; i++) {
+                var item = gateRepeater.itemAt(i)
+                if (item) {
+                    item.trigValue = trigs[i]
+                    item.holdValue = holds[i]
+                }
+            }
+        }
+    }
+
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: 12
@@ -454,6 +467,12 @@ ApplicationWindow {
                         font.pixelSize: 11
                         color: "#666666"
                         Layout.fillWidth: true
+                    }
+
+                    Button {
+                        text: "Read from Device"
+                        enabled: serialHandler.connected
+                        onClicked: serialHandler.readThresholds()
                     }
 
                     Button {

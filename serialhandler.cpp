@@ -31,7 +31,7 @@ void SerialHandler::refreshPorts()
 
     QDir dev("/dev");
     QStringList entries;
-    for (const QString &pattern : {"ttyUSB*", "ttyACM*", "ttyAMA*", "ttyS*"})
+    for (const QString &pattern : {"ttyUSB*", "ttyACM*", "ttyAMA*", "rfcomm*", "ttyS*"})
         entries += dev.entryList({pattern}, QDir::System);
     entries.sort();
 
@@ -91,12 +91,10 @@ void SerialHandler::connectToPort(const QString &portName)
     emit connectedChanged();
     setStatus(QString("Connected to %1 @ 115200 8N1").arg(portName));
 
-    // Silently read ABD value after device settles (200 ms)
-    QTimer::singleShot(200, this, [this]() {
+    // Read all threshold params after device settles (300 ms)
+    QTimer::singleShot(300, this, [this]() {
         if (m_fd < 0) return;
-        enterCommandMode();
-        readAbdParam();
-        exitCommandMode();
+        readThresholds();
     });
 }
 
@@ -171,27 +169,11 @@ void SerialHandler::writeParam(quint16 id, quint32 val)
     sendFrame(p);
 }
 
-// Write a parameter with ABD appended — persists to flash across power cycles
-void SerialHandler::writeParamPersist(quint16 id, quint32 val)
+void SerialHandler::readParam(quint16 id)
 {
     QByteArray p;
-    p.append(char(0x07)); p.append(char(0x00));
-    p.append(char(id & 0xFF));          p.append(char(id >> 8));
-    p.append(char(val & 0xFF));         p.append(char((val >>  8) & 0xFF));
-    p.append(char((val >> 16) & 0xFF)); p.append(char((val >> 24) & 0xFF));
-    // ABD (Anti-Bricking Device) marker + current ABD value for flash persistence
-    p.append(char(0x2F)); p.append(char(0x00));
-    p.append(char(m_abd & 0xFF));         p.append(char((m_abd >>  8) & 0xFF));
-    p.append(char((m_abd >> 16) & 0xFF)); p.append(char((m_abd >> 24) & 0xFF));
-    sendFrame(p);
-}
-
-// Read param 0x002F (ABD / hold threshold gate 15) so we can include it in future writes
-void SerialHandler::readAbdParam()
-{
-    QByteArray p;
-    p.append(char(0x08)); p.append(char(0x00)); // cmd 0x0008 (read parameter)
-    p.append(char(0x2F)); p.append(char(0x00)); // param 0x002F
+    p.append(char(0x08)); p.append(char(0x00));
+    p.append(char(id & 0xFF)); p.append(char(id >> 8));
     sendFrame(p);
 }
 
@@ -202,9 +184,9 @@ void SerialHandler::sendConfig(int maxRangeGate, int absenceReportDelay)
     if (m_fd < 0) { setStatus("Not connected"); return; }
 
     enterCommandMode();
-    writeParamPersist(0x0001, quint32(maxRangeGate));
-    writeParamPersist(0x0004, quint32(absenceReportDelay));
-    exitCommandMode();
+    writeParam(0x0001, quint32(maxRangeGate));
+    writeParam(0x0004, quint32(absenceReportDelay));
+    exitCommandMode(); // device saves to flash on exit
 
     setStatus(QString("Config sent: gate %1 (%2 m max), absence %3 s")
               .arg(maxRangeGate)
@@ -216,22 +198,32 @@ void SerialHandler::sendThresholds(QVariantList triggerDb100, QVariantList holdD
 {
     if (m_fd < 0) { setStatus("Not connected"); return; }
 
-    // Convert dB×100 integer → raw modulus-squared value  (raw = 10^(dB/10))
     auto dbToRaw = [](int db100) -> quint32 {
-        double db = db100 / 100.0;
-        return static_cast<quint32>(std::round(std::pow(10.0, db / 10.0)));
+        return static_cast<quint32>(std::round(std::pow(10.0, db100 / 1000.0)));
     };
 
     const int gates = qMin(16, qMin(triggerDb100.size(), holdDb100.size()));
 
     enterCommandMode();
     for (int g = 0; g < gates; ++g)
-        writeParamPersist(quint16(0x0010 + g), dbToRaw(triggerDb100[g].toInt()));
+        writeParam(quint16(0x0010 + g), dbToRaw(triggerDb100[g].toInt()));
     for (int g = 0; g < gates; ++g)
-        writeParamPersist(quint16(0x0020 + g), dbToRaw(holdDb100[g].toInt()));
+        writeParam(quint16(0x0020 + g), dbToRaw(holdDb100[g].toInt()));
     exitCommandMode();
 
     setStatus(QString("Thresholds sent for %1 gates").arg(gates));
+}
+
+void SerialHandler::readThresholds()
+{
+    if (m_fd < 0) { setStatus("Not connected"); return; }
+    m_readThreshCount = 0;
+    m_readThreshBuf.clear();
+    enterCommandMode();
+    for (int g = 0; g < 16; ++g) readParam(quint16(0x0010 + g)); // trigger
+    for (int g = 0; g < 16; ++g) readParam(quint16(0x0020 + g)); // hold
+    exitCommandMode();
+    setStatus("Reading thresholds from device...");
 }
 
 void SerialHandler::readFirmwareVersion()
@@ -379,13 +371,28 @@ void SerialHandler::parseCommandResponse(const QByteArray &frame)
     }
     case 0x07: // write parameter ACK — silent
         break;
-    case 0x08: { // read parameter ACK — update ABD if this was param 0x002F
+    case 0x08: { // read parameter ACK
         if (frame.size() < 14) return;
         quint32 val = (uint8_t)frame[10]
                     | ((uint8_t)frame[11] << 8)
                     | ((uint8_t)frame[12] << 16)
                     | ((uint8_t)frame[13] << 24);
-        m_abd = val; // cache for use in future writeParamPersist calls
+        if (m_readThreshCount < 0) break; // unexpected read, ignore
+        m_readThreshBuf.append(val);
+        if (m_readThreshBuf.size() < 32) break;
+        // All 32 params received — convert raw → dB×100 and emit
+        QVariantList trigs, holds;
+        for (int i = 0; i < 32; ++i) {
+            quint32 raw = m_readThreshBuf[i];
+            int db100 = (raw > 0)
+                ? int(std::round(10.0 * std::log10(double(raw)) * 100.0))
+                : 0;
+            (i < 16 ? trigs : holds).append(db100);
+        }
+        m_readThreshCount = -1;
+        m_readThreshBuf.clear();
+        setStatus("Thresholds loaded from device");
+        emit thresholdsRead(trigs, holds);
         break;
     }
     case 0xFF: // open command mode ACK — silent

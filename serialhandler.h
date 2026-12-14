@@ -34,6 +34,7 @@ public:
     Q_INVOKABLE void sendConfig(int maxRangeGate, int absenceReportDelay);
     // triggerDb100 / holdDb100: lists of 16 integers, each = dB value × 100
     Q_INVOKABLE void sendThresholds(QVariantList triggerDb100, QVariantList holdDb100);
+    Q_INVOKABLE void readThresholds(); // reads all 32 threshold params from device
     Q_INVOKABLE void readFirmwareVersion();
     Q_INVOKABLE void setMode(int mode); // 0=Normal, 1=Report, 2=Debug
 
@@ -42,6 +43,7 @@ signals:
     void receivedDataChanged();
     void connectedChanged();
     void statusMessageChanged();
+    void thresholdsRead(QVariantList trigDb100, QVariantList holdDb100);
 
 private slots:
     void onDataReady();
@@ -59,8 +61,7 @@ private:
     void enterCommandMode();
     void exitCommandMode();
     void writeParam(quint16 id, quint32 val);
-    void writeParamPersist(quint16 id, quint32 val); // includes ABD for flash persistence
-    void readAbdParam();                             // reads param 0x002F to update m_abd
+    void readParam(quint16 id);
 
     int              m_fd        = -1;
     QSocketNotifier *m_notifier  = nullptr;
@@ -72,5 +73,7 @@ private:
     bool             m_connected = false;
     int              m_rangeGate = -1;
     double           m_distanceM = -1.0;
-    quint32          m_abd       = 100; // Anti-Bricking Device value (read from device on connect)
+    // threshold read state
+    int              m_readThreshCount = -1;   // -1 = idle
+    QList<quint32>   m_readThreshBuf;
 };
