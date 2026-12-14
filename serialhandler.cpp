@@ -2,14 +2,16 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QTimer>
 
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <fcntl.h>
 #include <termios.h>
 #include <unistd.h>
 
-static constexpr double GATE_DIST_M = 0.70; // 70 cm per gate (per wiki)
+static constexpr double GATE_DIST_M = 0.70; // 70 cm per gate
 
 SerialHandler::SerialHandler(QObject *parent)
     : QObject(parent)
@@ -88,6 +90,14 @@ void SerialHandler::connectToPort(const QString &portName)
     m_connected = true;
     emit connectedChanged();
     setStatus(QString("Connected to %1 @ 115200 8N1").arg(portName));
+
+    // Silently read ABD value after device settles (200 ms)
+    QTimer::singleShot(200, this, [this]() {
+        if (m_fd < 0) return;
+        enterCommandMode();
+        readAbdParam();
+        exitCommandMode();
+    });
 }
 
 void SerialHandler::disconnectFromPort()
@@ -117,6 +127,8 @@ void SerialHandler::closePort()
     }
 }
 
+// ── Command mode helpers ─────────────────────────────────────────────────────
+
 // Wraps payload in the standard binary frame: FD FC FB FA [len16 LE] [payload] 04 03 02 01
 void SerialHandler::sendFrame(const QByteArray &payload)
 {
@@ -133,25 +145,66 @@ void SerialHandler::sendFrame(const QByteArray &payload)
     ::write(m_fd, frame.constData(), frame.size());
 }
 
+// Suspend radar output, enable command processing (must be first before any config command)
+void SerialHandler::enterCommandMode()
+{
+    QByteArray p;
+    p.append(char(0xFF)); p.append(char(0x00)); // cmd 0x00FF
+    p.append(char(0x01)); p.append(char(0x00)); // value 0x0001
+    sendFrame(p);
+}
+
+// Resume radar operation
+void SerialHandler::exitCommandMode()
+{
+    sendFrame(QByteArray("\xFE\x00", 2)); // cmd 0x00FE
+}
+
+// Write a parameter — RAM only, lost on power cycle
+void SerialHandler::writeParam(quint16 id, quint32 val)
+{
+    QByteArray p;
+    p.append(char(0x07)); p.append(char(0x00));
+    p.append(char(id & 0xFF));          p.append(char(id >> 8));
+    p.append(char(val & 0xFF));         p.append(char((val >>  8) & 0xFF));
+    p.append(char((val >> 16) & 0xFF)); p.append(char((val >> 24) & 0xFF));
+    sendFrame(p);
+}
+
+// Write a parameter with ABD appended — persists to flash across power cycles
+void SerialHandler::writeParamPersist(quint16 id, quint32 val)
+{
+    QByteArray p;
+    p.append(char(0x07)); p.append(char(0x00));
+    p.append(char(id & 0xFF));          p.append(char(id >> 8));
+    p.append(char(val & 0xFF));         p.append(char((val >>  8) & 0xFF));
+    p.append(char((val >> 16) & 0xFF)); p.append(char((val >> 24) & 0xFF));
+    // ABD (Anti-Bricking Device) marker + current ABD value for flash persistence
+    p.append(char(0x2F)); p.append(char(0x00));
+    p.append(char(m_abd & 0xFF));         p.append(char((m_abd >>  8) & 0xFF));
+    p.append(char((m_abd >> 16) & 0xFF)); p.append(char((m_abd >> 24) & 0xFF));
+    sendFrame(p);
+}
+
+// Read param 0x002F (ABD / hold threshold gate 15) so we can include it in future writes
+void SerialHandler::readAbdParam()
+{
+    QByteArray p;
+    p.append(char(0x08)); p.append(char(0x00)); // cmd 0x0008 (read parameter)
+    p.append(char(0x2F)); p.append(char(0x00)); // param 0x002F
+    sendFrame(p);
+}
+
+// ── Public API ───────────────────────────────────────────────────────────────
+
 void SerialHandler::sendConfig(int maxRangeGate, int absenceReportDelay)
 {
     if (m_fd < 0) { setStatus("Not connected"); return; }
 
-    // Command 0x0007: Write Parameter — one frame per param (device ACKs each with 0x0107)
-    auto writeParam = [this](quint16 id, quint32 val) {
-        QByteArray p;
-        p.append('\x07'); p.append('\x00');                  // cmd 0x0007
-        p.append(char(id & 0xFF));          p.append(char(id >> 8));
-        p.append(char(val & 0xFF));         p.append(char((val >>  8) & 0xFF));
-        p.append(char((val >> 16) & 0xFF)); p.append(char((val >> 24) & 0xFF));
-        sendFrame(p);
-    };
-
-    writeParam(0x0001, quint32(maxRangeGate));        // max range gate
-    writeParam(0x0004, quint32(absenceReportDelay));  // absence delay (s)
-
-    // Command 0x00FE: Save to flash — without this, config resets on power loss
-    sendFrame(QByteArray("\xFE\x00", 2));
+    enterCommandMode();
+    writeParamPersist(0x0001, quint32(maxRangeGate));
+    writeParamPersist(0x0004, quint32(absenceReportDelay));
+    exitCommandMode();
 
     setStatus(QString("Config sent: gate %1 (%2 m max), absence %3 s")
               .arg(maxRangeGate)
@@ -159,20 +212,42 @@ void SerialHandler::sendConfig(int maxRangeGate, int absenceReportDelay)
               .arg(absenceReportDelay));
 }
 
+void SerialHandler::sendThresholds(QVariantList triggerDb100, QVariantList holdDb100)
+{
+    if (m_fd < 0) { setStatus("Not connected"); return; }
+
+    // Convert dB×100 integer → raw modulus-squared value  (raw = 10^(dB/10))
+    auto dbToRaw = [](int db100) -> quint32 {
+        double db = db100 / 100.0;
+        return static_cast<quint32>(std::round(std::pow(10.0, db / 10.0)));
+    };
+
+    const int gates = qMin(16, qMin(triggerDb100.size(), holdDb100.size()));
+
+    enterCommandMode();
+    for (int g = 0; g < gates; ++g)
+        writeParamPersist(quint16(0x0010 + g), dbToRaw(triggerDb100[g].toInt()));
+    for (int g = 0; g < gates; ++g)
+        writeParamPersist(quint16(0x0020 + g), dbToRaw(holdDb100[g].toInt()));
+    exitCommandMode();
+
+    setStatus(QString("Thresholds sent for %1 gates").arg(gates));
+}
+
 void SerialHandler::readFirmwareVersion()
 {
     if (m_fd < 0) { setStatus("Not connected"); return; }
-    // Command 0x0000: Read Firmware Version
-    sendFrame(QByteArray("\x00\x00", 2));
+    enterCommandMode();
+    sendFrame(QByteArray("\x00\x00", 2)); // cmd 0x0000: Read Firmware Version
+    exitCommandMode();
 }
 
 void SerialHandler::setMode(int mode)
 {
     if (m_fd < 0) { setStatus("Not connected"); return; }
 
-    // Command 0x0012: Set Mode
-    // Normal = 0x64, Report = 0x04, Debug = 0x00
-    uint8_t modeVal = 0;
+    // Command 0x0012: Set Mode — paramID 0x0000, value = mode code
+    uint32_t modeVal = 0;
     const char *modeName = "Unknown";
     switch (mode) {
     case 0: modeVal = 0x64; modeName = "Normal"; break;
@@ -183,13 +258,20 @@ void SerialHandler::setMode(int mode)
 
     QByteArray payload;
     payload.append("\x12\x00", 2);           // command 0x0012
-    payload.append("\x00\x00", 2);           // sub-param
-    payload.append(char(modeVal));
-    payload.append("\x00\x00\x00", 3);       // uint32 LE mode value
+    payload.append("\x00\x00", 2);           // paramID 0x0000 (systemMode)
+    payload.append(char(modeVal & 0xFF));
+    payload.append(char((modeVal >>  8) & 0xFF));
+    payload.append(char((modeVal >> 16) & 0xFF));
+    payload.append(char((modeVal >> 24) & 0xFF));
 
+    enterCommandMode();
     sendFrame(payload);
+    exitCommandMode();
+
     setStatus(QString("Mode → %1").arg(modeName));
 }
+
+// ── Serial I/O ───────────────────────────────────────────────────────────────
 
 void SerialHandler::onDataReady()
 {
@@ -277,10 +359,10 @@ void SerialHandler::parseCommandResponse(const QByteArray &frame)
     const uint8_t  marker = (uint8_t)frame[7];
     const uint16_t status = (uint8_t)frame[8] | ((uint8_t)frame[9] << 8);
 
-    if (marker != 0x01) return; // not a command response
+    if (marker != 0x01) return;
 
     if (status != 0) {
-        setStatus(QString("Command 0x%1 failed (0x%2)")
+        setStatus(QString("Command 0x%1 failed (status 0x%2)")
                   .arg(cmd, 2, 16, QChar('0'))
                   .arg(status, 4, 16, QChar('0')));
         return;
@@ -295,10 +377,23 @@ void SerialHandler::parseCommandResponse(const QByteArray &frame)
             QString::fromLatin1(frame.constData() + 12, strLen)));
         break;
     }
-    case 0x07: // write parameter ACK
+    case 0x07: // write parameter ACK — silent
         break;
-    case 0xFE: // save-to-flash ACK — config persisted across power cycles
-        setStatus("Config saved to flash");
+    case 0x08: { // read parameter ACK — update ABD if this was param 0x002F
+        if (frame.size() < 14) return;
+        quint32 val = (uint8_t)frame[10]
+                    | ((uint8_t)frame[11] << 8)
+                    | ((uint8_t)frame[12] << 16)
+                    | ((uint8_t)frame[13] << 24);
+        m_abd = val; // cache for use in future writeParamPersist calls
+        break;
+    }
+    case 0xFF: // open command mode ACK — silent
+        break;
+    case 0xFE: // close command mode ACK
+        setStatus(statusMessage().startsWith("Config") || statusMessage().startsWith("Thresholds")
+                  ? statusMessage() + " — saved to flash"
+                  : "Command mode closed");
         break;
     default:
         break;
@@ -316,7 +411,7 @@ void SerialHandler::parseReportFrame(const QByteArray &frame)
     m_isActive = (detection == 0x01);
 
     if (m_isActive) {
-        m_rangeGate    = -1;                  // gate# not meaningful in report mode
+        m_rangeGate    = -1;
         m_distanceM    = distCm / 100.0;
         m_receivedData = QString("%1 cm").arg(distCm);
     } else {

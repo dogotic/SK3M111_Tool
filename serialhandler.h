@@ -3,6 +3,7 @@
 #include <QObject>
 #include <QSocketNotifier>
 #include <QStringList>
+#include <QVariantList>
 
 class SerialHandler : public QObject
 {
@@ -31,6 +32,8 @@ public:
     Q_INVOKABLE void disconnectFromPort();
     Q_INVOKABLE void refreshPorts();
     Q_INVOKABLE void sendConfig(int maxRangeGate, int absenceReportDelay);
+    // triggerDb100 / holdDb100: lists of 16 integers, each = dB value × 100
+    Q_INVOKABLE void sendThresholds(QVariantList triggerDb100, QVariantList holdDb100);
     Q_INVOKABLE void readFirmwareVersion();
     Q_INVOKABLE void setMode(int mode); // 0=Normal, 1=Report, 2=Debug
 
@@ -46,11 +49,18 @@ private slots:
 private:
     void setStatus(const QString &msg);
     void closePort();
-    void sendFrame(const QByteArray &payload); // wraps FD FC FB FA ... 04 03 02 01
+    void sendFrame(const QByteArray &payload);
     void processBuffer();
     void parseAsciiLine(const QByteArray &line);
     void parseCommandResponse(const QByteArray &frame);
     void parseReportFrame(const QByteArray &frame);
+
+    // Command mode helpers
+    void enterCommandMode();
+    void exitCommandMode();
+    void writeParam(quint16 id, quint32 val);
+    void writeParamPersist(quint16 id, quint32 val); // includes ABD for flash persistence
+    void readAbdParam();                             // reads param 0x002F to update m_abd
 
     int              m_fd        = -1;
     QSocketNotifier *m_notifier  = nullptr;
@@ -62,4 +72,5 @@ private:
     bool             m_connected = false;
     int              m_rangeGate = -1;
     double           m_distanceM = -1.0;
+    quint32          m_abd       = 100; // Anti-Bricking Device value (read from device on connect)
 };

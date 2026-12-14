@@ -4,11 +4,17 @@ import QtQuick.Layouts 1.15
 
 ApplicationWindow {
     visible: true
-    width: 520
-    height: 400
-    minimumWidth: 420
-    minimumHeight: 340
+    width: 560
+    height: 500
+    minimumWidth: 460
+    minimumHeight: 420
     title: "SK3M111 Viewer"
+
+    // Default gate thresholds from reference Windows tool (values × 100 for integer precision)
+    readonly property var trigDefaults: [4778, 4477, 3477, 3301, 2699, 2602, 2602, 2477,
+                                         2477, 2477, 2477, 2398, 2398, 2301, 2301, 2301]
+    readonly property var holdDefaults: [4602, 4301, 2602, 2477, 2477, 2301, 2301, 2176,
+                                         2176, 2000, 2000, 2000, 2000, 2000, 2000, 2000]
 
     ColumnLayout {
         anchors.fill: parent
@@ -48,265 +54,426 @@ ApplicationWindow {
             }
         }
 
-        // ── Sensor configuration ─────────────────────────────────────────
-        RowLayout {
+        // ── Tab bar ──────────────────────────────────────────────────────
+        TabBar {
+            id: tabBar
             Layout.fillWidth: true
-            spacing: 6
-            enabled: serialHandler.connected
 
-            Label { text: "Max gate:" }
-
-            SpinBox {
-                id: maxGateBox
-                from: 1; to: 15; value: 8
-            }
-
-            Label {
-                text: "(" + (maxGateBox.value * 70).toFixed(0) + " cm)"
-                color: "#666666"
-            }
-
-            Item { Layout.fillWidth: true }
-
-            Label { text: "Absence:" }
-
-            SpinBox {
-                id: absenceBox
-                from: 0; to: 65535; value: 10
-            }
-
-            Label { text: "s" }
-
-            Button {
-                text: "Configure"
-                onClicked: serialHandler.sendConfig(maxGateBox.value, absenceBox.value)
-            }
+            TabButton { text: "Monitor" }
+            TabButton { text: "Engineering" }
         }
 
-        // ── Mode + firmware ──────────────────────────────────────────────
-        RowLayout {
-            Layout.fillWidth: true
-            spacing: 6
-            enabled: serialHandler.connected
-
-            Label { text: "Mode:" }
-
-            ComboBox {
-                id: modeCombo
-                model: ["Normal", "Report", "Debug"]
-            }
-
-            Button {
-                text: "Set Mode"
-                onClicked: serialHandler.setMode(modeCombo.currentIndex)
-            }
-
-            Item { Layout.fillWidth: true }
-
-            Button {
-                text: "Read Firmware"
-                onClicked: serialHandler.readFirmwareVersion()
-            }
-        }
-
-        // ── Radar fan display ────────────────────────────────────────────
-        Canvas {
-            id: radarCanvas
+        // ── Tab pages ────────────────────────────────────────────────────
+        StackLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
+            currentIndex: tabBar.currentIndex
 
-            // Bind to sensor data — each change triggers a repaint
-            readonly property int    maxG:    maxGateBox.value
-            readonly property double distM:   serialHandler.distanceM
-            readonly property bool   active:  serialHandler.isActive
-            readonly property bool   online:  serialHandler.connected
-            readonly property string rawData: serialHandler.receivedData
+            // ══════════════════════════════════════════════════════════════
+            // Tab 0: Monitor
+            // ══════════════════════════════════════════════════════════════
+            ColumnLayout {
+                spacing: 6
 
-            onMaxGChanged:    requestPaint()
-            onDistMChanged:   requestPaint()
-            onActiveChanged:  requestPaint()
-            onOnlineChanged:  requestPaint()
-            onWidthChanged:   requestPaint()
-            onHeightChanged:  requestPaint()
+                // ── Sensor configuration ─────────────────────────────────
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+                    enabled: serialHandler.connected
 
-            onPaint: {
-                var ctx = getContext("2d")
-                ctx.clearRect(0, 0, width, height)
-                if (width < 10 || height < 10) return
+                    Label { text: "Max gate:" }
 
-                // ── Geometry ──────────────────────────────────────────────
-                var cx      = width / 2
-                var sy      = 32                              // sensor Y (pixels from top)
-                var availH  = height - sy - 24               // usable height below sensor
-                var scale   = availH / (maxG * 0.70)         // px per metre
-                var startA  = Math.PI / 6                    // 30° — right fan edge
-                var endA    = 5 * Math.PI / 6               // 150° — left fan edge
-
-                // ── Background ────────────────────────────────────────────
-                ctx.fillStyle = "#12121f"
-                ctx.fillRect(0, 0, width, height)
-
-                // ── Gate sectors (outer → inner so inner paints on top) ───
-                for (var g = maxG; g >= 1; g--) {
-                    var r       = g * 0.70 * scale
-                    var gateNear = (g - 1) * 0.70   // near edge of this gate in metres
-                    var gateFar  = g * 0.70          // far edge
-
-                    var hit = active && distM >= 0 &&
-                              distM > gateNear && distM <= gateFar
-
-                    if (hit) {
-                        // Detected gate — bright green
-                        ctx.fillStyle = "rgba(76,175,80,0.90)"
-                    } else if (active && distM >= 0 && g * 0.70 <= distM) {
-                        // Closer gates — dim green trail
-                        ctx.fillStyle = "rgba(46,125,50,0.30)"
-                    } else if (!active && online) {
-                        // OFF — faint red wash, brighter on outer gate
-                        ctx.fillStyle = g === maxG
-                            ? "rgba(198,40,40,0.45)"
-                            : "rgba(120,20,20,0.18)"
-                    } else {
-                        // Not connected / waiting
-                        ctx.fillStyle = "rgba(40,40,80,0.55)"
+                    SpinBox {
+                        id: maxGateBox
+                        from: 1; to: 15; value: 8
                     }
 
-                    ctx.beginPath()
-                    ctx.moveTo(cx, sy)
-                    ctx.arc(cx, sy, r, startA, endA)
-                    ctx.closePath()
-                    ctx.fill()
+                    Label {
+                        text: "(" + (maxGateBox.value * 70).toFixed(0) + " cm)"
+                        color: "#666666"
+                    }
+
+                    Item { Layout.fillWidth: true }
+
+                    Label { text: "Absence:" }
+
+                    SpinBox {
+                        id: absenceBox
+                        from: 0; to: 65535; value: 10
+                    }
+
+                    Label { text: "s" }
+
+                    Button {
+                        text: "Configure"
+                        onClicked: serialHandler.sendConfig(maxGateBox.value, absenceBox.value)
+                    }
                 }
 
-                // ── Gate arc outlines + distance labels ───────────────────
-                for (var g2 = 1; g2 <= maxG; g2++) {
-                    var r2 = g2 * 0.70 * scale
+                // ── Mode + firmware ──────────────────────────────────────
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+                    enabled: serialHandler.connected
 
-                    ctx.strokeStyle = "rgba(100,120,200,0.40)"
-                    ctx.lineWidth   = 1
-                    ctx.setLineDash([4, 4])
-                    ctx.beginPath()
-                    ctx.arc(cx, sy, r2, startA, endA)
-                    ctx.stroke()
-                    ctx.setLineDash([])
+                    Label { text: "Mode:" }
 
-                    // Label just right of the right-edge line
-                    var lx = cx + r2 * Math.cos(startA) + 4
-                    var ly = sy + r2 * Math.sin(startA) + 3
-                    ctx.fillStyle  = "rgba(160,180,230,0.75)"
-                    ctx.font       = "10px sans-serif"
-                    ctx.textAlign  = "left"
-                    ctx.fillText((g2 * 0.70 * 100).toFixed(0) + " cm", lx, ly)
+                    ComboBox {
+                        id: modeCombo
+                        model: ["Normal", "Report", "Debug"]
+                    }
+
+                    Button {
+                        text: "Set Mode"
+                        onClicked: serialHandler.setMode(modeCombo.currentIndex)
+                    }
+
+                    Item { Layout.fillWidth: true }
+
+                    Button {
+                        text: "Read Firmware"
+                        onClicked: serialHandler.readFirmwareVersion()
+                    }
                 }
 
-                // ── Outer boundary lines + arc ────────────────────────────
-                var outerR  = maxG * 0.70 * scale
-                var edgeCol = active ? "#4caf50" : (online ? "#ef5350" : "#5c6bc0")
-                ctx.strokeStyle = edgeCol
-                ctx.lineWidth   = 2
-                ctx.setLineDash([])
+                // ── Radar fan display ────────────────────────────────────
+                Canvas {
+                    id: radarCanvas
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
 
-                ctx.beginPath()
-                ctx.moveTo(cx, sy)
-                ctx.lineTo(cx + outerR * Math.cos(startA), sy + outerR * Math.sin(startA))
-                ctx.stroke()
+                    readonly property int    maxG:    maxGateBox.value
+                    readonly property double distM:   serialHandler.distanceM
+                    readonly property bool   active:  serialHandler.isActive
+                    readonly property bool   online:  serialHandler.connected
+                    readonly property string rawData: serialHandler.receivedData
 
-                ctx.beginPath()
-                ctx.moveTo(cx, sy)
-                ctx.lineTo(cx + outerR * Math.cos(endA), sy + outerR * Math.sin(endA))
-                ctx.stroke()
+                    onMaxGChanged:    requestPaint()
+                    onDistMChanged:   requestPaint()
+                    onActiveChanged:  requestPaint()
+                    onOnlineChanged:  requestPaint()
+                    onWidthChanged:   requestPaint()
+                    onHeightChanged:  requestPaint()
 
-                ctx.beginPath()
-                ctx.arc(cx, sy, outerR, startA, endA)
-                ctx.stroke()
+                    onPaint: {
+                        var ctx = getContext("2d")
+                        ctx.clearRect(0, 0, width, height)
+                        if (width < 10 || height < 10) return
 
-                // Exact-distance arc (report mode has sub-gate precision)
-                if (active && distM >= 0 && distM < maxG * 0.70) {
-                    var detR = distM * scale
-                    ctx.strokeStyle = "#ffffff"
-                    ctx.lineWidth   = 2
-                    ctx.beginPath()
-                    ctx.arc(cx, sy, detR, startA, endA)
-                    ctx.stroke()
+                        var cx      = width / 2
+                        var sy      = 32
+                        var availH  = height - sy - 24
+                        var scale   = availH / (maxG * 0.70)
+                        var startA  = Math.PI / 6
+                        var endA    = 5 * Math.PI / 6
+
+                        ctx.fillStyle = "#12121f"
+                        ctx.fillRect(0, 0, width, height)
+
+                        for (var g = maxG; g >= 1; g--) {
+                            var r       = g * 0.70 * scale
+                            var gateNear = (g - 1) * 0.70
+                            var gateFar  = g * 0.70
+                            var hit = active && distM >= 0 &&
+                                      distM > gateNear && distM <= gateFar
+
+                            if (hit) {
+                                ctx.fillStyle = "rgba(76,175,80,0.90)"
+                            } else if (active && distM >= 0 && g * 0.70 <= distM) {
+                                ctx.fillStyle = "rgba(46,125,50,0.30)"
+                            } else if (!active && online) {
+                                ctx.fillStyle = g === maxG
+                                    ? "rgba(198,40,40,0.45)"
+                                    : "rgba(120,20,20,0.18)"
+                            } else {
+                                ctx.fillStyle = "rgba(40,40,80,0.55)"
+                            }
+
+                            ctx.beginPath()
+                            ctx.moveTo(cx, sy)
+                            ctx.arc(cx, sy, r, startA, endA)
+                            ctx.closePath()
+                            ctx.fill()
+                        }
+
+                        for (var g2 = 1; g2 <= maxG; g2++) {
+                            var r2 = g2 * 0.70 * scale
+                            ctx.strokeStyle = "rgba(100,120,200,0.40)"
+                            ctx.lineWidth   = 1
+                            ctx.setLineDash([4, 4])
+                            ctx.beginPath()
+                            ctx.arc(cx, sy, r2, startA, endA)
+                            ctx.stroke()
+                            ctx.setLineDash([])
+
+                            var lx = cx + r2 * Math.cos(startA) + 4
+                            var ly = sy + r2 * Math.sin(startA) + 3
+                            ctx.fillStyle  = "rgba(160,180,230,0.75)"
+                            ctx.font       = "10px sans-serif"
+                            ctx.textAlign  = "left"
+                            ctx.fillText((g2 * 0.70 * 100).toFixed(0) + " cm", lx, ly)
+                        }
+
+                        var outerR  = maxG * 0.70 * scale
+                        var edgeCol = active ? "#4caf50" : (online ? "#ef5350" : "#5c6bc0")
+                        ctx.strokeStyle = edgeCol
+                        ctx.lineWidth   = 2
+                        ctx.setLineDash([])
+
+                        ctx.beginPath()
+                        ctx.moveTo(cx, sy)
+                        ctx.lineTo(cx + outerR * Math.cos(startA), sy + outerR * Math.sin(startA))
+                        ctx.stroke()
+
+                        ctx.beginPath()
+                        ctx.moveTo(cx, sy)
+                        ctx.lineTo(cx + outerR * Math.cos(endA), sy + outerR * Math.sin(endA))
+                        ctx.stroke()
+
+                        ctx.beginPath()
+                        ctx.arc(cx, sy, outerR, startA, endA)
+                        ctx.stroke()
+
+                        if (active && distM >= 0 && distM < maxG * 0.70) {
+                            var detR = distM * scale
+                            ctx.strokeStyle = "#ffffff"
+                            ctx.lineWidth   = 2
+                            ctx.beginPath()
+                            ctx.arc(cx, sy, detR, startA, endA)
+                            ctx.stroke()
+                        }
+
+                        if (active && distM >= 0 && distM <= maxG * 0.70) {
+                            var dotX = cx
+                            var dotY = sy + distM * scale
+                            var grd = ctx.createRadialGradient(dotX, dotY, 0, dotX, dotY, 22)
+                            grd.addColorStop(0.0, "rgba(229,57,53,0.70)")
+                            grd.addColorStop(1.0, "rgba(229,57,53,0.00)")
+                            ctx.fillStyle = grd
+                            ctx.beginPath()
+                            ctx.arc(dotX, dotY, 22, 0, Math.PI * 2)
+                            ctx.fill()
+
+                            ctx.fillStyle = "#e53935"
+                            ctx.beginPath()
+                            ctx.arc(dotX, dotY, 10, 0, Math.PI * 2)
+                            ctx.fill()
+
+                            ctx.strokeStyle = "rgba(255,255,255,0.85)"
+                            ctx.lineWidth   = 1.5
+                            ctx.stroke()
+                        }
+
+                        ctx.strokeStyle = "rgba(180,180,210,0.55)"
+                        ctx.lineWidth   = 1
+                        ctx.beginPath()
+                        ctx.moveTo(0, sy - 8)
+                        ctx.lineTo(width, sy - 8)
+                        ctx.stroke()
+
+                        ctx.strokeStyle = "rgba(140,140,170,0.45)"
+                        for (var hx = 0; hx < width + 16; hx += 12) {
+                            ctx.beginPath()
+                            ctx.moveTo(hx, sy - 8)
+                            ctx.lineTo(hx - 10, sy - 18)
+                            ctx.stroke()
+                        }
+
+                        ctx.fillStyle = "#1565c0"
+                        ctx.fillRect(cx - 7, sy - 8, 14, 14)
+                        ctx.strokeStyle = "#90caf9"
+                        ctx.lineWidth   = 1
+                        ctx.strokeRect(cx - 7, sy - 8, 14, 14)
+
+                        ctx.fillStyle  = "rgba(144,202,249,0.80)"
+                        ctx.font       = "9px sans-serif"
+                        ctx.textAlign  = "center"
+                        ctx.fillText("mmWave", cx, sy - 12)
+
+                        var textY = sy + outerR * 0.50
+                        var label = ""
+                        if (!online)             label = "Disconnected"
+                        else if (rawData === "") label = "Waiting…"
+                        else if (!active)        label = "OFF"
+                        else if (distM >= 0)     label = (distM * 100).toFixed(0) + " cm"
+                        else                     label = rawData
+
+                        ctx.font      = "bold 32px sans-serif"
+                        ctx.textAlign = "center"
+                        ctx.fillStyle = "rgba(0,0,0,0.65)"
+                        ctx.fillText(label, cx + 1, textY + 1)
+                        ctx.fillStyle = active  ? "#ffffff"
+                                      : online  ? "#ef9a9a"
+                                      :           "#78909c"
+                        ctx.fillText(label, cx, textY)
+                    }
+                }
+            } // Monitor tab
+
+            // ══════════════════════════════════════════════════════════════
+            // Tab 1: Engineering — per-gate Trigger / Hold thresholds
+            // ══════════════════════════════════════════════════════════════
+            ColumnLayout {
+                id: engPanel
+                spacing: 4
+
+                // ── Header row ───────────────────────────────────────────
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 0
+
+                    Label {
+                        text: "Gate"
+                        font.bold: true
+                        Layout.preferredWidth: 38
+                        horizontalAlignment: Text.AlignHCenter
+                    }
+                    Label {
+                        text: "Range"
+                        font.bold: true
+                        Layout.preferredWidth: 100
+                        horizontalAlignment: Text.AlignHCenter
+                    }
+                    Label {
+                        text: "Trigger (dB)"
+                        font.bold: true
+                        Layout.fillWidth: true
+                        horizontalAlignment: Text.AlignHCenter
+                    }
+                    Label {
+                        text: "Hold (dB)"
+                        font.bold: true
+                        Layout.fillWidth: true
+                        horizontalAlignment: Text.AlignHCenter
+                    }
                 }
 
-                // ── Detected object marker ───────────────────────────────
-                if (active && distM >= 0 && distM <= maxG * 0.70) {
-                    var dotX = cx
-                    var dotY = sy + distM * scale
+                Rectangle { Layout.fillWidth: true; height: 1; color: "#cccccc" }
 
-                    // Soft red glow
-                    var grd = ctx.createRadialGradient(dotX, dotY, 0, dotX, dotY, 22)
-                    grd.addColorStop(0.0, "rgba(229,57,53,0.70)")
-                    grd.addColorStop(1.0, "rgba(229,57,53,0.00)")
-                    ctx.fillStyle = grd
-                    ctx.beginPath()
-                    ctx.arc(dotX, dotY, 22, 0, Math.PI * 2)
-                    ctx.fill()
+                // ── Gate rows ────────────────────────────────────────────
+                ScrollView {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    contentWidth: availableWidth
 
-                    // Red circle
-                    ctx.fillStyle = "#e53935"
-                    ctx.beginPath()
-                    ctx.arc(dotX, dotY, 10, 0, Math.PI * 2)
-                    ctx.fill()
+                    ColumnLayout {
+                        width: parent.width
+                        spacing: 2
 
-                    // White border for contrast against green background
-                    ctx.strokeStyle = "rgba(255,255,255,0.85)"
-                    ctx.lineWidth   = 1.5
-                    ctx.stroke()
+                        Repeater {
+                            id: gateRepeater
+                            model: 16
+
+                            delegate: RowLayout {
+                                property int gate: index
+                                property alias trigValue: trigSpin.value
+                                property alias holdValue: holdSpin.value
+
+                                Layout.fillWidth: true
+                                spacing: 0
+
+                                // Highlight active gates (within maxGateBox range)
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 30
+                                    color: index <= maxGateBox.value
+                                           ? (index % 2 === 0 ? "#f0f4ff" : "#e8eeff")
+                                           : (index % 2 === 0 ? "#f8f8f8" : "#f0f0f0")
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 4
+                                        anchors.rightMargin: 4
+                                        spacing: 0
+
+                                        Label {
+                                            text: index
+                                            Layout.preferredWidth: 34
+                                            horizontalAlignment: Text.AlignHCenter
+                                            font.bold: index <= maxGateBox.value
+                                            color: index <= maxGateBox.value ? "#1a237e" : "#888888"
+                                        }
+                                        Label {
+                                            text: (index * 70) + "–" + ((index + 1) * 70) + " cm"
+                                            Layout.preferredWidth: 96
+                                            horizontalAlignment: Text.AlignHCenter
+                                            font.pixelSize: 11
+                                            color: index <= maxGateBox.value ? "#333333" : "#aaaaaa"
+                                        }
+
+                                        SpinBox {
+                                            id: trigSpin
+                                            Layout.fillWidth: true
+                                            from: 0; to: 10000; stepSize: 10
+                                            value: trigDefaults[index]
+                                            editable: true
+
+                                            textFromValue: function(v, locale) {
+                                                return (v / 100).toFixed(2)
+                                            }
+                                            valueFromText: function(t, locale) {
+                                                return Math.round(parseFloat(t) * 100)
+                                            }
+                                            validator: RegularExpressionValidator {
+                                                regularExpression: /[0-9]+\.?[0-9]*/
+                                            }
+                                        }
+
+                                        SpinBox {
+                                            id: holdSpin
+                                            Layout.fillWidth: true
+                                            from: 0; to: 10000; stepSize: 10
+                                            value: holdDefaults[index]
+                                            editable: true
+
+                                            textFromValue: function(v, locale) {
+                                                return (v / 100).toFixed(2)
+                                            }
+                                            valueFromText: function(t, locale) {
+                                                return Math.round(parseFloat(t) * 100)
+                                            }
+                                            validator: RegularExpressionValidator {
+                                                regularExpression: /[0-9]+\.?[0-9]*/
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } // Repeater
+                    }
+                } // ScrollView
+
+                // ── Send button ──────────────────────────────────────────
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+
+                    Label {
+                        text: "Active gates highlighted (0–" + maxGateBox.value + ")"
+                        font.pixelSize: 11
+                        color: "#666666"
+                        Layout.fillWidth: true
+                    }
+
+                    Button {
+                        text: "Send All Thresholds"
+                        enabled: serialHandler.connected
+                        highlighted: true
+                        onClicked: {
+                            var trigs = []
+                            var holds = []
+                            for (var i = 0; i < 16; i++) {
+                                var item = gateRepeater.itemAt(i)
+                                trigs.push(item.trigValue)
+                                holds.push(item.holdValue)
+                            }
+                            serialHandler.sendThresholds(trigs, holds)
+                        }
+                    }
                 }
-
-                // ── Ceiling (hatch lines above sensor) ───────────────────
-                ctx.strokeStyle = "rgba(180,180,210,0.55)"
-                ctx.lineWidth   = 1
-                ctx.beginPath()
-                ctx.moveTo(0, sy - 8)
-                ctx.lineTo(width, sy - 8)
-                ctx.stroke()
-
-                ctx.strokeStyle = "rgba(140,140,170,0.45)"
-                for (var hx = 0; hx < width + 16; hx += 12) {
-                    ctx.beginPath()
-                    ctx.moveTo(hx, sy - 8)
-                    ctx.lineTo(hx - 10, sy - 18)
-                    ctx.stroke()
-                }
-
-                // ── Sensor square ─────────────────────────────────────────
-                ctx.fillStyle = "#1565c0"
-                ctx.fillRect(cx - 7, sy - 8, 14, 14)
-                ctx.strokeStyle = "#90caf9"
-                ctx.lineWidth   = 1
-                ctx.strokeRect(cx - 7, sy - 8, 14, 14)
-
-                ctx.fillStyle  = "rgba(144,202,249,0.80)"
-                ctx.font       = "9px sans-serif"
-                ctx.textAlign  = "center"
-                ctx.fillText("mmWave", cx, sy - 12)
-
-                // ── Status / distance text (centred in fan) ───────────────
-                var textY = sy + outerR * 0.50
-
-                var label = ""
-                if (!online)       label = "Disconnected"
-                else if (rawData === "") label = "Waiting…"
-                else if (!active)  label = "OFF"
-                else if (distM >= 0) label = (distM * 100).toFixed(0) + " cm"
-                else               label = rawData
-
-                ctx.font      = "bold 32px sans-serif"
-                ctx.textAlign = "center"
-
-                // Drop shadow
-                ctx.fillStyle = "rgba(0,0,0,0.65)"
-                ctx.fillText(label, cx + 1, textY + 1)
-
-                ctx.fillStyle = active  ? "#ffffff"
-                              : online  ? "#ef9a9a"
-                              :           "#78909c"
-                ctx.fillText(label, cx, textY)
-            }
-        }
+            } // Engineering tab
+        } // StackLayout
 
         // ── Status bar ───────────────────────────────────────────────────
         Label {
