@@ -15,6 +15,7 @@ class SerialHandler : public QObject
     Q_PROPERTY(double distanceM READ distanceM NOTIFY receivedDataChanged) // metres, -1 if no target
     Q_PROPERTY(bool connected READ connected NOTIFY connectedChanged)
     Q_PROPERTY(QString statusMessage READ statusMessage NOTIFY statusMessageChanged)
+    Q_PROPERTY(QVariantList gateEnergies READ gateEnergies NOTIFY gateEnergiesChanged)
 
 public:
     explicit SerialHandler(QObject *parent = nullptr);
@@ -27,6 +28,7 @@ public:
     double      distanceM()      const { return m_distanceM; }
     bool        connected()      const { return m_connected; }
     QString     statusMessage()  const { return m_statusMessage; }
+    QVariantList gateEnergies()  const { return m_gateEnergies; }
 
     Q_INVOKABLE void connectToPort(const QString &portName);
     Q_INVOKABLE void disconnectFromPort();
@@ -43,6 +45,7 @@ signals:
     void receivedDataChanged();
     void connectedChanged();
     void statusMessageChanged();
+    void gateEnergiesChanged();
     void thresholdsRead(QVariantList trigDb100, QVariantList holdDb100);
 
 private slots:
@@ -76,4 +79,6 @@ private:
     // threshold read state
     int              m_readThreshCount = -1;   // -1 = idle
     QList<quint32>   m_readThreshBuf;
+    // live per-gate energies (Report mode, 16 × uint16, raw square-of-modulus)
+    QVariantList     m_gateEnergies;
 };

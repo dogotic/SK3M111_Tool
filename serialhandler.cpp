@@ -409,22 +409,31 @@ void SerialHandler::parseCommandResponse(const QByteArray &frame)
 
 void SerialHandler::parseReportFrame(const QByteArray &frame)
 {
-    // Layout: [4 hdr][2 len][1 detection][2 dist_cm][32 gate_energy × 16][4 tail]
+    // Layout: [4 hdr][2 len][1 detection][2 dist_cm][16×2 gate_energy][4 tail]
+    // Energy: 16 gates × 2-byte LE uint16, same "square of modulus" unit as thresholds
     if (frame.size() < 10) return;
 
     const uint8_t  detection = (uint8_t)frame[6];
     const uint16_t distCm    = (uint8_t)frame[7] | ((uint8_t)frame[8] << 8);
 
-    m_isActive = (detection == 0x01);
+    m_isActive  = (detection == 0x01);
+    m_rangeGate = -1;
 
     if (m_isActive) {
-        m_rangeGate    = -1;
         m_distanceM    = distCm / 100.0;
         m_receivedData = QString("%1 cm").arg(distCm);
     } else {
-        m_rangeGate    = -1;
         m_distanceM    = -1.0;
         m_receivedData = "OFF";
+    }
+
+    if (frame.size() >= 9 + 16 * 2) {
+        m_gateEnergies.clear();
+        for (int g = 0; g < 16; ++g) {
+            quint32 e = (uint8_t)frame[9 + g*2] | ((uint8_t)frame[10 + g*2] << 8);
+            m_gateEnergies.append(e);
+        }
+        emit gateEnergiesChanged();
     }
 
     emit receivedDataChanged();

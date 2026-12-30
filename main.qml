@@ -4,10 +4,10 @@ import QtQuick.Layouts 1.15
 
 ApplicationWindow {
     visible: true
-    width: 560
-    height: 500
-    minimumWidth: 460
-    minimumHeight: 420
+    width: 580
+    height: 620
+    minimumWidth: 480
+    minimumHeight: 520
     title: "SK3M111 Viewer"
 
     // Default gate thresholds from reference Windows tool (values × 100 for integer precision)
@@ -359,6 +359,12 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         horizontalAlignment: Text.AlignHCenter
                     }
+                    Label {
+                        text: "Live (dB)"
+                        font.bold: true
+                        Layout.preferredWidth: 60
+                        horizontalAlignment: Text.AlignHCenter
+                    }
                 }
 
                 Rectangle { Layout.fillWidth: true; height: 1; color: "#cccccc" }
@@ -382,6 +388,10 @@ ApplicationWindow {
                                 property int gate: index
                                 property alias trigValue: trigSpin.value
                                 property alias holdValue: holdSpin.value
+                                readonly property real liveRaw: (serialHandler.gateEnergies.length > index)
+                                                                ? serialHandler.gateEnergies[index] : 0
+                                readonly property real liveDb:  liveRaw > 0
+                                                                ? (10 * Math.log(liveRaw) / Math.LN10) : 0
 
                                 Layout.fillWidth: true
                                 spacing: 0
@@ -450,12 +460,142 @@ ApplicationWindow {
                                                 regularExpression: /[0-9]+\.?[0-9]*/
                                             }
                                         }
+
+                                        Label {
+                                            Layout.preferredWidth: 56
+                                            horizontalAlignment: Text.AlignHCenter
+                                            font.pixelSize: 11
+                                            font.bold: liveRaw > 0
+                                            text: liveRaw > 0 ? liveDb.toFixed(1) : "—"
+                                            color: liveRaw === 0  ? "#aaaaaa"
+                                                 : liveDb >= trigSpin.value / 100 ? "#ef5350"
+                                                 : liveDb >= holdSpin.value / 100 ? "#ffa726"
+                                                 : "#4caf50"
+                                        }
                                     }
                                 }
                             }
                         } // Repeater
                     }
                 } // ScrollView
+
+                // ── Live energy chart ────────────────────────────────────
+                Canvas {
+                    id: energyChart
+                    Layout.fillWidth: true
+                    height: 110
+
+                    readonly property var energies: serialHandler.gateEnergies
+
+                    onEnergiesChanged: requestPaint()
+                    onWidthChanged:    requestPaint()
+
+                    onPaint: {
+                        var ctx = getContext("2d")
+                        ctx.clearRect(0, 0, width, height)
+
+                        // Background
+                        ctx.fillStyle = "#1a1a2e"
+                        ctx.fillRect(0, 0, width, height)
+
+                        var maxDb  = 50          // uint16 max → ~48.2 dB
+                        var padL   = 28          // left margin for Y axis labels
+                        var padB   = 16          // bottom for gate numbers
+                        var chartW = width - padL - 4
+                        var chartH = height - padB - 4
+
+                        // Y grid + labels (every 10 dB)
+                        ctx.font = "9px sans-serif"
+                        ctx.textAlign = "right"
+                        for (var db = 0; db <= maxDb; db += 10) {
+                            var gy = chartH - (db / maxDb) * chartH + 4
+                            ctx.strokeStyle = "rgba(255,255,255,0.12)"
+                            ctx.lineWidth = 1
+                            ctx.setLineDash([2, 3])
+                            ctx.beginPath()
+                            ctx.moveTo(padL, gy)
+                            ctx.lineTo(width - 4, gy)
+                            ctx.stroke()
+                            ctx.setLineDash([])
+                            ctx.fillStyle = "rgba(200,200,220,0.7)"
+                            ctx.fillText(db, padL - 2, gy + 3)
+                        }
+
+                        if (!energies || energies.length === 0) {
+                            ctx.fillStyle = "rgba(150,150,170,0.5)"
+                            ctx.font = "11px sans-serif"
+                            ctx.textAlign = "center"
+                            ctx.fillText("Switch to Report Mode to see live energies", width/2, height/2)
+                            return
+                        }
+
+                        var slotW = chartW / 16
+                        var barW  = Math.max(2, slotW - 3)
+
+                        for (var g = 0; g < 16; g++) {
+                            var raw   = energies[g]
+                            var eDb   = raw > 0 ? (10 * Math.log(raw) / Math.LN10) : 0
+                            eDb = Math.min(eDb, maxDb)
+
+                            var x     = padL + g * slotW + (slotW - barW) / 2
+                            var barH  = (eDb / maxDb) * chartH
+                            var by    = chartH - barH + 4
+
+                            // Energy bar
+                            var item  = gateRepeater.itemAt(g)
+                            var tDb   = item ? (item.trigValue / 100.0) : 999
+                            var hDb   = item ? (item.holdValue / 100.0) : 999
+                            ctx.fillStyle = eDb >= tDb ? "#ef5350"
+                                          : eDb >= hDb ? "#ffa726"
+                                          :              "#42a5f5"
+                            ctx.fillRect(x, by, barW, barH)
+
+                            // Trigger threshold tick (yellow)
+                            if (item && tDb <= maxDb) {
+                                var ty = chartH - (tDb / maxDb) * chartH + 4
+                                ctx.strokeStyle = "#ffeb3b"
+                                ctx.lineWidth = 1.5
+                                ctx.setLineDash([])
+                                ctx.beginPath()
+                                ctx.moveTo(x - 1, ty)
+                                ctx.lineTo(x + barW + 1, ty)
+                                ctx.stroke()
+                            }
+
+                            // Hold threshold tick (green)
+                            if (item && hDb <= maxDb) {
+                                var hy = chartH - (hDb / maxDb) * chartH + 4
+                                ctx.strokeStyle = "#66bb6a"
+                                ctx.lineWidth = 1.5
+                                ctx.beginPath()
+                                ctx.moveTo(x - 1, hy)
+                                ctx.lineTo(x + barW + 1, hy)
+                                ctx.stroke()
+                            }
+
+                            // Gate number
+                            ctx.fillStyle = "rgba(180,180,220,0.8)"
+                            ctx.font = "9px sans-serif"
+                            ctx.textAlign = "center"
+                            ctx.fillText(g, x + barW / 2, height - 3)
+                        }
+
+                        // Legend
+                        ctx.font = "9px sans-serif"
+                        ctx.textAlign = "left"
+                        var lx = padL + 4, ly = 13
+                        ctx.fillStyle = "#42a5f5"; ctx.fillRect(lx, ly - 7, 10, 7)
+                        ctx.fillStyle = "#ddd"; ctx.fillText("Energy", lx + 13, ly)
+                        lx += 60
+                        ctx.strokeStyle = "#ffeb3b"; ctx.lineWidth = 1.5
+                        ctx.beginPath(); ctx.moveTo(lx, ly - 3); ctx.lineTo(lx + 10, ly - 3); ctx.stroke()
+                        ctx.fillStyle = "#ddd"; ctx.fillText("Trigger", lx + 13, ly)
+                        lx += 60
+                        ctx.strokeStyle = "#66bb6a"
+                        ctx.beginPath(); ctx.moveTo(lx, ly - 3); ctx.lineTo(lx + 10, ly - 3); ctx.stroke()
+                        ctx.fillStyle = "#ddd"; ctx.fillText("Hold", lx + 13, ly)
+                    }
+                }
 
                 // ── Send button ──────────────────────────────────────────
                 RowLayout {
